@@ -1,0 +1,66 @@
+name: Build APK
+
+on:
+  push:
+    branches: [deep-tune]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Signing key (optional, keeps the same signature between updates)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > app/release.jks; fi
+
+      - name: Build
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - run: cp app/build/outputs/apk/release/app-release.apk DeepTune.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeepTune-apk
+          path: DeepTune.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: deeptune-v1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Deep Tune 1.0.${{ github.run_number }}
+          files: DeepTune.apk
+          make_latest: true
+
+      - name: Publish build log (branch deep-tune-ci)
+        if: always()
+        run: |
+          cp build.log /tmp/build.log 2>/dev/null || echo "no build log" > /tmp/build.log
+          echo "${{ job.status }} run ${{ github.run_number }} $(date -u)" > /tmp/status.txt
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          git checkout -q --orphan ci-log-tmp
+          git rm -rfq --cached .
+          cp /tmp/build.log /tmp/status.txt .
+          git add -f build.log status.txt
+          git commit -qm "CI log ${{ github.run_number }}"
+          git push -qf origin HEAD:deep-tune-ci
