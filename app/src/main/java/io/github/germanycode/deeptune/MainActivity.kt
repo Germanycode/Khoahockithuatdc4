@@ -42,15 +42,15 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.parseColor("#0b0d10")
-        window.navigationBarColor = Color.parseColor("#0b0d10")
+        window.statusBarColor = Color.parseColor("#06080f")
+        window.navigationBarColor = Color.parseColor("#06080f")
 
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
 
         web = WebView(this)
-        web.setBackgroundColor(Color.parseColor("#0b0d10"))
+        web.setBackgroundColor(Color.parseColor("#06080f"))
         setContentView(web)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
