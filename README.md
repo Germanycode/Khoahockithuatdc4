@@ -10,6 +10,16 @@ Nhạc tự sinh, điều biến biên độ theo nhịp não (Deep Work, Learni
 
 Nếu máy (Xiaomi, Oppo, Samsung…) vẫn tắt nhạc khi khoá màn hình: vào Cài đặt > Pin > Deep Tune > chọn **Không hạn chế**.
 
+## Trình phát hệ thống
+
+Khi phát, app hiện thẻ trình phát nhạc chuẩn của Android (ảnh bìa theo chế độ, tên bản nhạc, nút Phát/Tạm dừng, Bài khác, Tắt). Thẻ này dùng chung cho thanh thông báo, màn hình khoá, tai nghe Bluetooth và đảo thông báo quanh camera trên Xiaomi HyperOS.
+
+- Có cuộc gọi hay app khác phát âm thanh ngắn: nhạc tạm dừng rồi tự phát lại.
+- App nhạc khác bắt đầu phát: Deep Tune dừng.
+- Tạm dừng quá 15 phút thì thẻ tự tắt.
+
+Trên Xiaomi, nếu không thấy đảo quanh camera: Cài đặt > Thông báo > Deep Tune, bật thông báo và "Thông báo nổi"; Cài đặt > Ứng dụng > Deep Tune, bật **Tự khởi động**.
+
 ## Build
 
 Mỗi lần push lên nhánh `deep-tune`, GitHub Actions tự build APK và tạo bản phát hành mới.

@@ -22,12 +22,23 @@ class MainActivity : Activity() {
 
     private lateinit var web: WebView
 
-    // The notification's pause button and the lock screen send this broadcast.
-    private val pauseReceiver = object : BroadcastReceiver() {
+    // The notification buttons, the lock screen, the Xiaomi island, headphones and audio focus
+    // changes all arrive here as commands for the page.
+    private val cmdReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            web.evaluateJavascript("window.__dtPause && window.__dtPause()", null)
+            when (intent.getStringExtra(PlaybackService.EXTRA_CMD)) {
+                PlaybackService.CMD_PLAY -> js("window.__dtPlay && window.__dtPlay()")
+                PlaybackService.CMD_PAUSE -> js("window.__dtPause && window.__dtPause()")
+                PlaybackService.CMD_NEXT -> js("window.__dtNext && window.__dtNext()")
+                PlaybackService.CMD_STOP -> {
+                    js("window.__dtPause && window.__dtPause()")
+                    stopService(Intent(this@MainActivity, PlaybackService::class.java))
+                }
+            }
         }
     }
+
+    private fun js(code: String) = web.evaluateJavascript(code, null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,12 +69,12 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
-        val filter = IntentFilter(PlaybackService.ACTION_PAUSE)
+        val filter = IntentFilter(PlaybackService.ACTION_CMD)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(pauseReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(cmdReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(pauseReceiver, filter)
+            registerReceiver(cmdReceiver, filter)
         }
     }
 
@@ -71,14 +82,19 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setPlaying(playing: Boolean, title: String) {
             runOnUiThread {
-                val intent = Intent(this@MainActivity, PlaybackService::class.java)
-                if (playing) {
-                    intent.putExtra(PlaybackService.EXTRA_TITLE, title)
-                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
-                } else {
-                    stopService(intent)
+                try {
+                    PlaybackService.update(this@MainActivity, playing, title)
+                } catch (e: Exception) {
+                    // Android can refuse to start the player while the app is in the background.
+                    android.util.Log.w("DeepTune", "player service", e)
                 }
             }
+        }
+
+        // Cover picture for the notification, lock screen and island, drawn by the page per mode.
+        @JavascriptInterface
+        fun setArt(pngBase64: String) {
+            runOnUiThread { PlaybackService.setArtBase64(pngBase64) }
         }
     }
 
@@ -100,7 +116,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        try { unregisterReceiver(pauseReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(cmdReceiver) } catch (_: Exception) {}
         stopService(Intent(this, PlaybackService::class.java))
         web.destroy()
         super.onDestroy()

@@ -1,117 +1,269 @@
 package io.github.germanycode.deeptune
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Base64
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
+import androidx.media.AudioAttributesCompat
+import androidx.media.AudioFocusRequestCompat
+import androidx.media.AudioManagerCompat
 
-// A media playback service: keeps the app alive with a notification while music plays,
-// holds the CPU awake when the screen is off, and offers pause on the notification and lock screen.
+// The system side of the player. While music plays (and for a while after a pause) it keeps a
+// media notification and an active MediaSession, which is what Android and HyperOS use for the
+// media card in the notification shade, the lock screen controls and the island around the camera.
+// The page stays the source of truth: buttons here send a command to the page, the page plays or
+// pauses and reports back through setPlaying().
 class PlaybackService : Service() {
 
     companion object {
-        const val ACTION_PAUSE = "io.github.germanycode.deeptune.PAUSE"
-        const val EXTRA_TITLE = "title"
+        const val ACTION_CMD = "io.github.germanycode.deeptune.CMD"
+        const val EXTRA_CMD = "cmd"
+        const val CMD_PLAY = "play"
+        const val CMD_PAUSE = "pause"
+        const val CMD_NEXT = "next"
+        const val CMD_STOP = "stop"
+        private const val EXTRA_TITLE = "title"
         private const val CHANNEL = "playback"
         private const val NOTIFICATION_ID = 1
+        private const val PAUSED_TIMEOUT_MS = 15 * 60 * 1000L
+
+        @Volatile var instance: PlaybackService? = null
+        private var art: Bitmap? = null
+
+        // Called by the page (through MainActivity) whenever it starts, pauses or changes track.
+        fun update(ctx: Context, playing: Boolean, title: String) {
+            val s = instance
+            if (s != null) { s.apply(playing, title); return }
+            if (!playing) return
+            val i = Intent(ctx, PlaybackService::class.java).putExtra(EXTRA_TITLE, title)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        fun setArt(png: ByteArray) {
+            art = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return
+            instance?.refresh()
+        }
+
+        fun setArtBase64(b64: String) = try { setArt(Base64.decode(b64, Base64.DEFAULT)) } catch (_: Exception) {}
     }
 
+    private lateinit var session: MediaSessionCompat
+    private lateinit var audio: AudioManager
     private var wakeLock: PowerManager.WakeLock? = null
-    private var session: MediaSessionCompat? = null
+    private var playing = false
+    private var title = "Deep Tune"
+    private var foreground = false
+    private var hasFocus = false
+    private var resumeOnGain = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val pausedTimeout = Runnable { send(CMD_STOP) }
+
+    private val focusRequest by lazy {
+        AudioFocusRequestCompat.Builder(AudioManagerCompat.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributesCompat.Builder()
+                    .setUsage(AudioAttributesCompat.USAGE_MEDIA)
+                    .setContentType(AudioAttributesCompat.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                when (change) {
+                    // Another player started: stop, like any music app.
+                    AudioManager.AUDIOFOCUS_LOSS -> { resumeOnGain = false; if (playing) send(CMD_PAUSE) }
+                    // A call or a short sound: pause and come back afterwards.
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (playing) { resumeOnGain = true; send(CMD_PAUSE) }
+                    AudioManager.AUDIOFOCUS_GAIN -> if (resumeOnGain) { resumeOnGain = false; send(CMD_PLAY) }
+                }
+            }
+            .build()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Deep Tune"
-        val manager = getSystemService(NotificationManager::class.java)
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        audio = getSystemService(AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "Phát nhạc", NotificationManager.IMPORTANCE_LOW)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL, "Trình phát nhạc", NotificationManager.IMPORTANCE_LOW).apply {
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
             )
         }
-
-        val s = session ?: MediaSessionCompat(this, "DeepTune").also {
-            it.setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPause() = sendPause()
-                override fun onStop() = sendPause()
+        session = MediaSessionCompat(this, "DeepTune").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() = send(CMD_PLAY)
+                override fun onPause() = send(CMD_PAUSE)
+                override fun onSkipToNext() = send(CMD_NEXT)
+                override fun onStop() = send(CMD_STOP)
             })
-            it.isActive = true
-            session = it
+            setSessionActivity(openIntent())
+            isActive = true
         }
-        s.setMetadata(
-            MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "Deep Tune")
-                .build()
-        )
-        s.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setActions(PlaybackStateCompat.ACTION_PAUSE or PlaybackStateCompat.ACTION_STOP)
-                .setState(PlaybackStateCompat.STATE_PLAYING, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1f)
-                .build()
-        )
+    }
 
-        val open = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val pause = PendingIntent.getBroadcast(
-            this, 1,
-            Intent(ACTION_PAUSE).setPackage(packageName),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val notification = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle(title)
-            .setContentText("Đang phát")
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setSilent(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(R.drawable.ic_pause, "Tạm dừng", pause)
-            .setStyle(
-                androidx.media.app.NotificationCompat.MediaStyle()
-                    .setMediaSession(s.sessionToken)
-                    .setShowActionsInCompactView(0)
-            )
-            .build()
-
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-
-        if (wakeLock == null) {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DeepTune:playback").apply {
-                setReferenceCounted(false)
-                acquire(12 * 60 * 60 * 1000L)
-            }
-        }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        apply(true, intent?.getStringExtra(EXTRA_TITLE) ?: title)
         return START_NOT_STICKY
     }
 
-    private fun sendPause() {
-        sendBroadcast(Intent(ACTION_PAUSE).setPackage(packageName))
+    fun apply(nowPlaying: Boolean, newTitle: String) {
+        if (newTitle.isNotBlank()) title = newTitle
+        playing = nowPlaying
+        handler.removeCallbacks(pausedTimeout)
+        if (playing) {
+            resumeOnGain = false
+            if (!hasFocus) hasFocus = AudioManagerCompat.requestAudioFocus(audio, focusRequest) ==
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            holdWake(true)
+        } else {
+            // Keep focus while waiting to resume after a call; otherwise let other apps play.
+            if (!resumeOnGain && hasFocus) { AudioManagerCompat.abandonAudioFocusRequest(audio, focusRequest); hasFocus = false }
+            holdWake(false)
+            handler.postDelayed(pausedTimeout, PAUSED_TIMEOUT_MS)
+        }
+        refresh()
+    }
+
+    fun refresh() {
+        val parts = title.split(" · ")
+        val name = parts.first()
+        val sub = if (parts.size > 1) parts.drop(1).joinToString(" · ") else "Deep Tune"
+        val cover = art ?: defaultArt()
+
+        session.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, name)
+                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, name)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, sub)
+                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, sub)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "Deep Tune")
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, cover)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ART, cover)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, cover)
+                .build()
+        )
+        session.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(
+                    PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                        PlaybackStateCompat.ACTION_STOP
+                )
+                .setState(
+                    if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                    PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, if (playing) 1f else 0f
+                )
+                .build()
+        )
+        session.isActive = true
+
+        val toggle = if (playing)
+            NotificationCompat.Action(R.drawable.ic_pause, "Tạm dừng", cmdIntent(CMD_PAUSE, 1))
+        else
+            NotificationCompat.Action(R.drawable.ic_play, "Phát", cmdIntent(CMD_PLAY, 2))
+
+        val notification = NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setLargeIcon(cover)
+            .setContentTitle(name)
+            .setContentText(sub)
+            .setSubText(if (playing) "Đang phát" else "Đã tạm dừng")
+            .setContentIntent(openIntent())
+            .setDeleteIntent(cmdIntent(CMD_STOP, 5))
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setOngoing(playing)
+            .setShowWhen(false)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(toggle)
+            .addAction(R.drawable.ic_next, "Bài khác", cmdIntent(CMD_NEXT, 3))
+            .addAction(R.drawable.ic_close, "Tắt", cmdIntent(CMD_STOP, 4))
+            .setStyle(
+                androidx.media.app.NotificationCompat.MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(0, 1)
+                    .setShowCancelButton(true)
+                    .setCancelButtonIntent(cmdIntent(CMD_STOP, 4))
+            )
+            .build()
+
+        if (!foreground) {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            foreground = true
+        } else {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun defaultArt(): Bitmap =
+        ContextCompat.getDrawable(this, R.mipmap.ic_launcher)!!.toBitmap(512, 512)
+
+    private fun openIntent(): PendingIntent = PendingIntent.getActivity(
+        this, 0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun cmdIntent(cmd: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+        this, code,
+        Intent(ACTION_CMD).setPackage(packageName).putExtra(EXTRA_CMD, cmd),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun send(cmd: String) {
+        sendBroadcast(Intent(ACTION_CMD).setPackage(packageName).putExtra(EXTRA_CMD, cmd))
+    }
+
+    private fun holdWake(on: Boolean) {
+        if (on) {
+            if (wakeLock == null) {
+                val pm = getSystemService(POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DeepTune:playback").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            wakeLock?.acquire(12 * 60 * 60 * 1000L)
+        } else {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
     }
 
     override fun onDestroy() {
-        wakeLock?.let { if (it.isHeld) it.release() }
+        instance = null
+        handler.removeCallbacks(pausedTimeout)
+        holdWake(false)
         wakeLock = null
-        session?.release()
-        session = null
+        if (hasFocus) AudioManagerCompat.abandonAudioFocusRequest(audio, focusRequest)
+        session.isActive = false
+        session.release()
         if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
         super.onDestroy()
     }
