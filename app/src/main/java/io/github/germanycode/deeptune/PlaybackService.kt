@@ -5,11 +5,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -44,7 +48,8 @@ class PlaybackService : Service() {
         private const val EXTRA_TITLE = "title"
         private const val CHANNEL = "playback"
         private const val NOTIFICATION_ID = 1
-        private const val PAUSED_TIMEOUT_MS = 15 * 60 * 1000L
+        private const val PAUSED_TIMEOUT_MS = 60 * 60 * 1000L
+        private const val RESUME_WINDOW_MS = 30 * 60 * 1000L
 
         @Volatile var instance: PlaybackService? = null
         private var art: Bitmap? = null
@@ -76,6 +81,53 @@ class PlaybackService : Service() {
     private var resumeOnGain = false
     private val handler = Handler(Looper.getMainLooper())
     private val pausedTimeout = Runnable { send(CMD_STOP) }
+
+    // Headphones: like Spotify, pause the moment the sound would move to the loudspeaker
+    // (AirPods taken out or disconnected, a cable pulled), and remember why we paused, so that
+    // when the headphones come back within half an hour the music starts again by itself.
+    // Ear-detection play/pause from AirPods arrives as media buttons on the MediaSession below.
+    private var pausedByOutputAt = 0L
+    private var noisyRegistered = false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && playing) {
+                pausedByOutputAt = System.currentTimeMillis()
+                send(CMD_PAUSE)
+            }
+        }
+    }
+    private val resumeOnHeadphones = Runnable { if (!playing) send(CMD_PLAY) }
+    private val deviceCallback by lazy {
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
+                if (playing || pausedByOutputAt == 0L) return
+                if (added.none { it.isSink && isHeadphones(it.type) }) return
+                val fresh = System.currentTimeMillis() - pausedByOutputAt < RESUME_WINDOW_MS
+                pausedByOutputAt = 0L
+                // Give Bluetooth a moment to take the audio route before the music starts.
+                if (fresh) handler.postDelayed(resumeOnHeadphones, 1200)
+            }
+        }
+    }
+
+    private fun isHeadphones(type: Int) = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET,
+        26 /* TYPE_BLE_HEADSET */, 27 /* TYPE_BLE_SPEAKER */ -> true
+        else -> false
+    }
+
+    private fun listenNoisy(on: Boolean) {
+        if (on == noisyRegistered) return
+        if (on) {
+            val f = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyReceiver, f, Context.RECEIVER_EXPORTED)
+            else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(noisyReceiver, f)
+        } else {
+            try { unregisterReceiver(noisyReceiver) } catch (_: Exception) {}
+        }
+        noisyRegistered = on
+    }
 
     private val focusRequest by lazy {
         AudioFocusRequestCompat.Builder(AudioManagerCompat.AUDIOFOCUS_GAIN)
@@ -121,6 +173,7 @@ class PlaybackService : Service() {
             setSessionActivity(openIntent())
             isActive = true
         }
+        if (Build.VERSION.SDK_INT >= 23) audio.registerAudioDeviceCallback(deviceCallback, handler)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -134,12 +187,16 @@ class PlaybackService : Service() {
         handler.removeCallbacks(pausedTimeout)
         if (playing) {
             resumeOnGain = false
+            pausedByOutputAt = 0L
+            handler.removeCallbacks(resumeOnHeadphones)
+            listenNoisy(true)
             if (!hasFocus) hasFocus = AudioManagerCompat.requestAudioFocus(audio, focusRequest) ==
                 AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             holdWake(true)
         } else {
             // Keep focus while waiting to resume after a call; otherwise let other apps play.
             if (!resumeOnGain && hasFocus) { AudioManagerCompat.abandonAudioFocusRequest(audio, focusRequest); hasFocus = false }
+            listenNoisy(false)
             holdWake(false)
             handler.postDelayed(pausedTimeout, PAUSED_TIMEOUT_MS)
         }
@@ -259,6 +316,9 @@ class PlaybackService : Service() {
     override fun onDestroy() {
         instance = null
         handler.removeCallbacks(pausedTimeout)
+        handler.removeCallbacks(resumeOnHeadphones)
+        listenNoisy(false)
+        if (Build.VERSION.SDK_INT >= 23) audio.unregisterAudioDeviceCallback(deviceCallback)
         holdWake(false)
         wakeLock = null
         if (hasFocus) AudioManagerCompat.abandonAudioFocusRequest(audio, focusRequest)

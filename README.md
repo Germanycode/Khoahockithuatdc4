@@ -16,7 +16,8 @@ Khi phát, app hiện thẻ trình phát nhạc chuẩn của Android (ảnh bì
 
 - Có cuộc gọi hay app khác phát âm thanh ngắn: nhạc tạm dừng rồi tự phát lại.
 - App nhạc khác bắt đầu phát: Deep Tune dừng.
-- Tạm dừng quá 15 phút thì thẻ tự tắt.
+- Tháo tai nghe (AirPods, tai nghe Bluetooth hay có dây): nhạc dừng ngay để không phát ra loa. Đeo lại trong vòng 30 phút: nhạc tự phát tiếp. Nút chạm trên tai nghe cũng phát/tạm dừng được.
+- Tạm dừng quá 60 phút thì thẻ tự tắt.
 
 Trên Xiaomi, nếu không thấy đảo quanh camera: Cài đặt > Thông báo > Deep Tune, bật thông báo và "Thông báo nổi"; Cài đặt > Ứng dụng > Deep Tune, bật **Tự khởi động**.
 
